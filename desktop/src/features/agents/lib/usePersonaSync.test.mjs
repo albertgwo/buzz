@@ -7,9 +7,12 @@ import {
   KIND_MANAGED_AGENT,
   KIND_PERSONA,
   KIND_TEAM,
+  KIND_TEAM_CATALOG,
 } from "@/shared/constants/kinds";
 import {
   coalesceManagedAgentBackfill,
+  orderCatalogHeadsLast,
+  PersonaHistoryDenseBoundaryError,
   startPersonaSync,
 } from "./usePersonaSync.ts";
 
@@ -17,6 +20,7 @@ const EXPECTED_KINDS = [
   KIND_PERSONA,
   KIND_TEAM,
   KIND_MANAGED_AGENT,
+  KIND_TEAM_CATALOG,
   KIND_DELETION,
 ];
 
@@ -67,6 +71,42 @@ test("startup backfill keeps only the newest managed-agent head per coordinate",
   );
 });
 
+// Regression guard for the fresh-device backfill ordering defect (Carl r10 P1,
+// finding 2): the relay serves history newest-first, so a freshly shared 30178
+// head arrives before the 30176 team and 30175 personas it projects. Dispatched
+// in that order, the inbound team refresh runs before device B's personas
+// hydrate — member resolution fails and the owner's valid shared head is purged
+// plus falsely tombstoned. `orderCatalogHeadsLast` MUST defer every catalog head
+// past its constituents while preserving relay order within each group.
+test("orderCatalogHeadsLast defers catalog heads past all constituents", () => {
+  const catalog = event({ id: "cat", kind: KIND_TEAM_CATALOG, createdAt: 30 });
+  const team = event({ id: "team", kind: KIND_TEAM, createdAt: 20 });
+  const persona = event({ id: "p1", kind: KIND_PERSONA, createdAt: 10 });
+  const deletion = event({ id: "del", kind: KIND_DELETION, createdAt: 5 });
+
+  assert.deepEqual(
+    // Relay newest-first order: catalog head lands before its constituents.
+    orderCatalogHeadsLast([catalog, team, persona, deletion]).map(
+      ({ id }) => id,
+    ),
+    ["team", "p1", "del", "cat"],
+    "constituents dispatch first; the catalog head is deferred to the end",
+  );
+});
+
+test("orderCatalogHeadsLast preserves relay order within each group", () => {
+  const catA = event({ id: "cat-a", kind: KIND_TEAM_CATALOG, createdAt: 40 });
+  const catB = event({ id: "cat-b", kind: KIND_TEAM_CATALOG, createdAt: 30 });
+  const teamA = event({ id: "team-a", kind: KIND_TEAM, createdAt: 20 });
+  const teamB = event({ id: "team-b", kind: KIND_TEAM, createdAt: 10 });
+
+  assert.deepEqual(
+    orderCatalogHeadsLast([catA, teamA, catB, teamB]).map(({ id }) => id),
+    ["team-a", "team-b", "cat-a", "cat-b"],
+    "a stable partition keeps newest-wins order inside constituents and heads",
+  );
+});
+
 // Regression guard for the fresh-start backfill gap (F3): a device that comes
 // online AFTER another published gets zero history from a live-only `limit: 0`
 // subscription, because reconnect-replay's since-cursor is undefined until the
@@ -87,7 +127,7 @@ test("startPersonaSync backfills history including the deletion kind", () => {
 
   startPersonaSync("owner-pubkey", "wss://relay.example", () => false);
 
-  assert.equal(fetchCalls.length, 1, "must do exactly one backfill fetch");
+  assert.equal(fetchCalls.length, 1, "empty first page exhausts in one fetch");
   assert.deepEqual(
     fetchCalls[0].kinds,
     EXPECTED_KINDS,
@@ -98,6 +138,7 @@ test("startPersonaSync backfills history including the deletion kind", () => {
     "backfill must request a positive limit — limit:0 returns no history",
   );
   assert.deepEqual(fetchCalls[0].authors, ["owner-pubkey"]);
+  assert.equal(fetchCalls[0].until, undefined, "first page carries no cursor");
 
   assert.equal(liveCalls.length, 1);
   assert.deepEqual(
@@ -107,6 +148,151 @@ test("startPersonaSync backfills history including the deletion kind", () => {
   );
 
   mock.reset();
+});
+
+// Regression guard for Thufir r10 P2 finding 2 (hydration boundary). The history
+// fetch and the live subscription start concurrently into ONE reconcile chain. A
+// live/replayed 30178 catalog head that arrives BEFORE the backfill has
+// reconciled its 30175/30176 constituents drives the inbound team refresh against
+// an unhydrated persona store — member resolution fails and the owner's valid
+// witness is purged plus falsely tombstoned. `startPersonaSync` MUST buffer live
+// events until the ordered backfill is dispatched, then drain them. Removing the
+// buffer dispatches the live head first and turns this RED.
+test("startPersonaSync buffers live catalog heads until the backfill hydrates constituents", async () => {
+  const invokedIds = [];
+  globalThis.window = {
+    __TAURI_INTERNALS__: {
+      invoke: (_cmd, args) => {
+        invokedIds.push(JSON.parse(args.eventJson).id);
+        return Promise.resolve();
+      },
+    },
+  };
+
+  let resolveBackfill;
+  const backfill = new Promise((resolve) => {
+    resolveBackfill = resolve;
+  });
+  mock.method(relayClient, "fetchEvents", () => backfill);
+  let onEvent;
+  mock.method(relayClient, "subscribeLive", (_filter, listener) => {
+    onEvent = listener;
+    return Promise.resolve(() => Promise.resolve());
+  });
+
+  startPersonaSync("owner-pubkey", "wss://relay.example", () => false);
+  await new Promise((resolve) => setImmediate(resolve));
+
+  // A freshly shared catalog head arrives live before the history resolves.
+  onEvent(event({ id: "cat-live", kind: KIND_TEAM_CATALOG, createdAt: 100 }));
+  // The delayed backfill returns the constituents (relay newest-first).
+  resolveBackfill([
+    event({ id: "team", kind: KIND_TEAM, createdAt: 90 }),
+    event({ id: "persona", kind: KIND_PERSONA, createdAt: 80 }),
+  ]);
+  await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.deepEqual(
+    invokedIds,
+    ["team", "persona", "cat-live"],
+    "constituents hydrate first; the buffered live catalog head drains last",
+  );
+
+  mock.reset();
+  delete globalThis.window;
+});
+
+// Regression guard for Thufir r10 P2 finding 3 (capped page). The relay clamps a
+// REQ to `max_limit` and serves newest-first, so a large owner's full history
+// exceeds one 500-event page: a newer 30178/30176 can land in-page while an older
+// required 30175 constituent falls beyond it. `startPersonaSync` MUST page to
+// exhaustion via the `until` cursor so every constituent hydrates before the
+// catalog head. Removing pagination leaves the required persona unfetched.
+test("startPersonaSync pages history to exhaustion so an out-of-page constituent hydrates before the catalog head", async () => {
+  const invokedIds = [];
+  globalThis.window = {
+    __TAURI_INTERNALS__: {
+      invoke: (_cmd, args) => {
+        invokedIds.push(JSON.parse(args.eventJson).id);
+        return Promise.resolve();
+      },
+    },
+  };
+
+  // Page 1 (newest-first): the catalog head, the team, and 498 filler personas —
+  // a full page whose oldest event is created_at 501.
+  const page1 = [
+    event({ id: "cat", kind: KIND_TEAM_CATALOG, createdAt: 1000 }),
+    event({ id: "team", kind: KIND_TEAM, createdAt: 999 }),
+  ];
+  for (let i = 0; i < 498; i += 1) {
+    page1.push(
+      event({
+        id: `filler-${i}`,
+        kind: KIND_PERSONA,
+        createdAt: 998 - i,
+        dTag: `filler-${i}`,
+      }),
+    );
+  }
+  // Page 2: the boundary event re-returned by the inclusive `until`, plus the
+  // required older persona that fell outside page 1.
+  const boundary = page1[page1.length - 1];
+  const page2 = [
+    boundary,
+    event({
+      id: "req-persona",
+      kind: KIND_PERSONA,
+      createdAt: 100,
+      dTag: "req-persona",
+    }),
+  ];
+
+  const fetchCalls = [];
+  mock.method(relayClient, "fetchEvents", (filter) => {
+    fetchCalls.push(filter);
+    return Promise.resolve(filter.until === undefined ? page1 : page2);
+  });
+  mock.method(relayClient, "subscribeLive", () =>
+    Promise.resolve(() => Promise.resolve()),
+  );
+
+  startPersonaSync("owner-pubkey", "wss://relay.example", () => false);
+  for (let i = 0; i < 5; i += 1)
+    await new Promise((resolve) => setImmediate(resolve));
+
+  assert.equal(
+    fetchCalls.length,
+    2,
+    "a full first page triggers a second page",
+  );
+  assert.equal(
+    fetchCalls[1].until,
+    501,
+    "the second page is cursored on the oldest event",
+  );
+  assert.ok(
+    invokedIds.includes("req-persona"),
+    "the out-of-page constituent must be fetched and reconciled",
+  );
+  assert.ok(
+    invokedIds.indexOf("req-persona") < invokedIds.indexOf("cat"),
+    "the required persona hydrates before the catalog head",
+  );
+  assert.equal(
+    invokedIds[invokedIds.length - 1],
+    "cat",
+    "the catalog head reconciles last, after every constituent",
+  );
+  assert.equal(
+    invokedIds.filter((id) => id === boundary.id).length,
+    1,
+    "the inclusive-cursor boundary event is deduped, not reconciled twice",
+  );
+
+  mock.reset();
+  delete globalThis.window;
 });
 
 // Regression guard for the arrival-scope fix (F6): the reconcile must carry the
@@ -157,6 +343,201 @@ test("startPersonaSync forwards its own relay as the event arrival relay", async
 
   mock.reset();
   delete globalThis.window;
+});
+
+// Regression guard for Will r10 P3 finding 1 (dense-boundary pagination). The WS
+// filter exposes only a time-only `until` cursor, so when MORE than one page of
+// events shares the oldest boundary second the cursor cannot advance: page 2
+// returns the same slice, and older events (a required 30175) are unreachable.
+// `fetchOwnerHistoryToExhaustion` MUST throw `PersonaHistoryDenseBoundaryError`
+// rather than treat the unadvanceable page as exhaustion. The pipeline then
+// enters degraded-live and DROPS catalog heads (their constituents never
+// hydrated). Reverting to time-only `added === 0` termination silently completes
+// backfill as if exhaustive: the live catalog head is reconciled (the purge
+// path) instead of dropped, turning this RED.
+test("startPersonaSync fails loudly on a dense boundary and degrades to catalog-dropping live sync", async () => {
+  const invokedIds = [];
+  globalThis.window = {
+    __TAURI_INTERNALS__: {
+      invoke: (_cmd, args) => {
+        invokedIds.push(JSON.parse(args.eventJson).id);
+        return Promise.resolve();
+      },
+    },
+  };
+
+  // 500 events all sharing created_at 100 — a full page whose oldest cannot
+  // advance the cursor. The required older persona at 50 is unreachable behind
+  // the dense second. The relay re-returns the same slice for `until: 100`.
+  const densePage = [];
+  for (let i = 0; i < 500; i += 1)
+    densePage.push(
+      event({
+        id: `dense-${i}`,
+        kind: KIND_PERSONA,
+        createdAt: 100,
+        dTag: `d-${i}`,
+      }),
+    );
+
+  const fetchCalls = [];
+  mock.method(relayClient, "fetchEvents", (filter) => {
+    fetchCalls.push(filter);
+    return Promise.resolve(densePage);
+  });
+  let onEvent;
+  mock.method(relayClient, "subscribeLive", (_filter, listener) => {
+    onEvent = listener;
+    return Promise.resolve(() => Promise.resolve());
+  });
+
+  startPersonaSync("owner-pubkey", "wss://relay.example", () => false);
+  for (let i = 0; i < 5; i += 1)
+    await new Promise((resolve) => setImmediate(resolve));
+
+  assert.equal(
+    fetchCalls.length,
+    2,
+    "a full first page pages once more, then the dense second aborts fetching",
+  );
+  assert.equal(
+    fetchCalls[1].until,
+    100,
+    "the second page is cursored on the dense second",
+  );
+
+  // Degraded-live: a live catalog head is dropped (unhydrated constituents),
+  // but a live team edit still reconciles — the subscription is not inert.
+  onEvent(event({ id: "live-cat", kind: KIND_TEAM_CATALOG, createdAt: 200 }));
+  onEvent(
+    event({ id: "live-team", kind: KIND_TEAM, createdAt: 201, dTag: "t1" }),
+  );
+  for (let i = 0; i < 3; i += 1)
+    await new Promise((resolve) => setImmediate(resolve));
+
+  assert.ok(
+    !invokedIds.includes("live-cat"),
+    "the live catalog head is dropped in degraded mode, not reconciled",
+  );
+  assert.ok(
+    invokedIds.includes("live-team"),
+    "a live team edit still reconciles — degraded sync is not inert",
+  );
+
+  mock.reset();
+  delete globalThis.window;
+});
+
+// Regression guard for Will r10 P3 finding 2 (backfill rejection stranding live
+// sync). A transient history-fetch rejection must not leave the subscription
+// permanently unhydrated with `liveBuffer` accumulating forever. The backfill
+// MUST retry with bounded backoff; on success the buffer drains and live events
+// reconcile. Restoring a log-only `.catch` (no retry, `hydrated` never set)
+// leaves the buffered live event unreconciled, turning this RED.
+test("startPersonaSync retries a transient backfill rejection so a buffered live event still reconciles", async () => {
+  mock.timers.enable({ apis: ["setTimeout"] });
+  const invokedIds = [];
+  globalThis.window = {
+    __TAURI_INTERNALS__: {
+      invoke: (_cmd, args) => {
+        invokedIds.push(JSON.parse(args.eventJson).id);
+        return Promise.resolve();
+      },
+    },
+  };
+
+  let attempts = 0;
+  mock.method(relayClient, "fetchEvents", () => {
+    attempts += 1;
+    // Fail the first two attempts transiently, then succeed with empty history.
+    return attempts < 3
+      ? Promise.reject(new Error("relay unreachable"))
+      : Promise.resolve([]);
+  });
+  let onEvent;
+  mock.method(relayClient, "subscribeLive", (_filter, listener) => {
+    onEvent = listener;
+    return Promise.resolve(() => Promise.resolve());
+  });
+
+  startPersonaSync("owner-pubkey", "wss://relay.example", () => false);
+  await new Promise((resolve) => setImmediate(resolve));
+
+  // A live event arrives while backfill is still failing — it must buffer, not
+  // be lost.
+  onEvent(
+    event({
+      id: "live-persona",
+      kind: KIND_PERSONA,
+      createdAt: 300,
+      dTag: "p1",
+    }),
+  );
+
+  // Drive the bounded backoff timers (500ms, then 1000ms) to the retry that
+  // succeeds, flushing the promise chain between ticks.
+  for (let i = 0; i < 6; i += 1) {
+    mock.timers.tick(2_000);
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+
+  assert.equal(attempts, 3, "backfill retried until it succeeded");
+  assert.ok(
+    invokedIds.includes("live-persona"),
+    "the buffered live event reconciles after the retry hydrates — not stranded",
+  );
+
+  mock.reset();
+  mock.timers.reset();
+  delete globalThis.window;
+});
+
+// `PersonaHistoryDenseBoundaryError` is deterministic (a dense second cannot
+// clear on retry), so the pipeline must NOT retry it — it goes straight to
+// degraded-live. Guards against a future refactor that lumps it in with
+// transient rejections and burns three fetch attempts on an unrecoverable state.
+test("startPersonaSync does not retry a dense-boundary error", async () => {
+  globalThis.window = {
+    __TAURI_INTERNALS__: { invoke: () => Promise.resolve() },
+  };
+  const densePage = [];
+  for (let i = 0; i < 500; i += 1)
+    densePage.push(
+      event({
+        id: `d-${i}`,
+        kind: KIND_PERSONA,
+        createdAt: 100,
+        dTag: `x-${i}`,
+      }),
+    );
+  const fetchCalls = [];
+  mock.method(relayClient, "fetchEvents", (filter) => {
+    fetchCalls.push(filter);
+    return Promise.resolve(densePage);
+  });
+  mock.method(relayClient, "subscribeLive", () =>
+    Promise.resolve(() => Promise.resolve()),
+  );
+
+  startPersonaSync("owner-pubkey", "wss://relay.example", () => false);
+  for (let i = 0; i < 5; i += 1)
+    await new Promise((resolve) => setImmediate(resolve));
+
+  assert.equal(
+    fetchCalls.length,
+    2,
+    "page 1 (full) + page 2 (dense) then abort — no retry attempts",
+  );
+
+  mock.reset();
+  delete globalThis.window;
+});
+
+test("PersonaHistoryDenseBoundaryError names the boundary second", () => {
+  const error = new PersonaHistoryDenseBoundaryError(42);
+  assert.ok(error instanceof Error);
+  assert.equal(error.name, "PersonaHistoryDenseBoundaryError");
+  assert.match(error.message, /42/);
 });
 
 test("startPersonaSync serializes inbound reconciliation in relay order", async () => {
